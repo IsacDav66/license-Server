@@ -10,7 +10,7 @@ const axios = require('axios');
 const { renderStore } = require('./views/store');
 const { renderVerify } = require('./views/verify');
 const { renderDocs } = require('./views/docs');
-const { renderMarketplace } = require('./views/marketplace'); // <--- AÑADE ESTA LÍNEA
+const { renderMarketplace } = require('./views/marketplace');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -21,14 +21,15 @@ const pool = new Pool({
     ssl: { rejectUnauthorized: false }
 });
 
+// Almacén temporal en memoria para JIDs de usuarios sin licencia en BD
+const freeJids = new Map();
+
 app.use(express.json());
 
-
-// IMPORTANTE: Pon esto antes de cualquier otra ruta app.get o app.post
-// Esto sirve la carpeta assets para que sea pública
+// Servir archivos estáticos
 app.use('/stunbot/assets', express.static(path.join(__dirname, 'assets')));
 
-// LOG DE DEPURACIÓN: Añade esto para ver qué está pidiendo el servidor
+// LOG DE DEPURACIÓN
 app.use((req, res, next) => {
     if (req.url.includes('assets')) {
         console.log(`📂 [Static Server] Petición recibida: ${req.url}`);
@@ -48,7 +49,6 @@ app.post('/stunbot/create-checkout', async (req, res) => {
             password: process.env.TEBEX_PRIVATE_KEY.trim()
         };
 
-        // PASO 1: Crear la canasta (Basket)
         const basketResponse = await axios.post('https://checkout.tebex.io/api/baskets', {
             complete_url: "https://davcenter.servequake.com/stunbot/verify?success=true",
             cancel_url: "https://davcenter.servequake.com/stunbot/store"
@@ -57,16 +57,12 @@ app.post('/stunbot/create-checkout', async (req, res) => {
         const basketIdent = basketResponse.data.data.ident;
         console.log("✅ Canasta creada:", basketIdent);
 
-        // PASO 2: Añadir el paquete a la canasta
         await axios.post(`https://checkout.tebex.io/api/baskets/${basketIdent}/packages`, {
             package_id: 7383010,
             qty: 1
         }, { auth });
 
         console.log("✅ Paquete añadido a la canasta");
-
-        // PASO 3: Devolver la URL de checkout
-        // Según tu captura, la URL está en basketResponse.data.data.links.checkout
         res.json({ url: basketResponse.data.data.links.checkout });
 
     } catch (error) {
@@ -81,8 +77,6 @@ app.post('/stunbot/create-checkout', async (req, res) => {
         }
     }
 });
-
-
 
 // Función para escanear plugins de la tienda
 const getMarketplacePlugins = () => {
@@ -113,15 +107,13 @@ const getMarketplacePlugins = () => {
                         const marketplaceData = eval("(" + objectStr + ")");
                         const nameMatch = content.match(/name:\s*['"](.*?)['"]/);
                         const descMatch = content.match(/description:\s*['"](.*?)['"]/);
-                        
-                        // --- NUEVO: Extraer la categoría ---
                         const categoryMatch = content.match(/category:\s*['"](.*?)['"]/);
 
                         pluginsList.push({
                             tebex_id: marketplaceData.tebex_id,
                             name: nameMatch ? nameMatch[1] : file,
                             desc: descMatch ? descMatch[1] : 'Sin descripción',
-                            category: categoryMatch ? categoryMatch[1] : 'Otros', // <--- Categoría extraída
+                            category: categoryMatch ? categoryMatch[1] : 'Otros',
                             icon: marketplaceData.icon || 'fa-plug',
                             price: marketplaceData.price || '0.00',
                             preview: marketplaceData.preview,
@@ -137,24 +129,20 @@ const getMarketplacePlugins = () => {
     return pluginsList;
 };
 
-// Ruta del Marketplace (Ahora es dinámica)
 app.get('/stunbot/marketplace', (req, res) => {
     const plugins = getMarketplacePlugins();
     res.send(renderMarketplace(plugins));
 });
 
-
-// Servir el logo para las vistas previas de WhatsApp
 app.get('/stunbot/logo.png', (req, res) => {
     const logoPath = path.join(__dirname, 'assets', 'logo.png');
-    
-    // Verificamos si el archivo existe antes de enviarlo
     if (fs.existsSync(logoPath)) {
         res.sendFile(logoPath);
     } else {
         res.status(404).send('Logo no encontrado');
     }
 });
+
 // ==========================================
 // 2. TEBEX - WEBHOOK (ENTREGA DE LICENCIA)
 // ==========================================
@@ -167,13 +155,11 @@ app.post('/stunbot/tebex-webhook', async (req, res) => {
         const pkgId = data.subject.items[0].package_id;
 
         try {
-            if (pkgId === 7383010) { // ID DE LA LICENCIA BASE
+            if (pkgId === 7383010) {
                 const newLicense = `STUNBOT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
                 await pool.query('INSERT INTO licenses (license_key, whatsapp_jid, is_active, client_name) VALUES ($1, $2, $3, $4)', [newLicense, 'pendiente@s.whatsapp.net', true, email]);
                 console.log("✅ Licencia Base Creada");
             } else {
-                // ES UN PLUGIN
-                // Buscamos la licencia del cliente por su email
                 const user = await pool.query('SELECT license_key FROM licenses WHERE client_name = $1', [email]);
                 if (user.rows.length > 0) {
                     const lkey = user.rows[0].license_key;
@@ -188,22 +174,16 @@ app.post('/stunbot/tebex-webhook', async (req, res) => {
     }
 });
 
-
-// 1. Ruta al certificado que acabas de subir
+// Conexión a la DB de Brainroots
 const caAivenPath = path.join(__dirname, 'ca-aiven.pem');
-
-// 2. Conexión a la DB de Brainroots usando el Certificado Real
 const brainrootsPool = new Pool({
     connectionString: process.env.BRAINROOTS_DATABASE_URL,
     ssl: {
-        // Leemos el certificado
         ca: fs.readFileSync(caAivenPath).toString(),
-        // Ahora sí podemos poner esto en true para máxima seguridad
         rejectUnauthorized: true 
     }
 });
 
-// 3. Endpoint de Sincronización
 app.get('/stunbot/api/sync/brainroots', async (req, res) => {
     try {
         console.log("☁️  Consultando Brainroots con certificado CA...");
@@ -214,6 +194,7 @@ app.get('/stunbot/api/sync/brainroots', async (req, res) => {
         res.status(500).json({ error: "Error de autenticación SSL con la base de datos" });
     }
 });
+
 // ==========================================
 // 3. RUTAS DE NAVEGACIÓN
 // ==========================================
@@ -232,70 +213,104 @@ app.get('/stunbot/verify', async (req, res) => {
 });
 
 // ==========================================
-// 4. API - VERIFICACIÓN Y GESTIÓN
+// 4. API - VERIFICACIÓN LIBRE (SIN LICENCIAS)
 // ==========================================
-// 1. Verificación de Licencia
+
+// 1. Verificación de Licencia (SIEMPRE DEJA PASAR)
 app.post('/stunbot/verify', async (req, res) => {
-    const { license_key } = req.body;
+    const { license_key, jid } = req.body || {};
+
     try {
-        const result = await pool.query('SELECT whatsapp_jid, is_active, ignored_groups FROM licenses WHERE license_key = $1', [license_key]);
-        
-        if (result.rows.length > 0) {
-            const lic = result.rows[0];
-            if (lic.is_active) {
-                return res.json({ 
-                    valid: true, 
-                    jid: lic.whatsapp_jid, 
-                    ignored_groups: lic.ignored_groups || "" 
+        if (license_key) {
+            const result = await pool.query(
+                'SELECT whatsapp_jid, ignored_groups FROM licenses WHERE license_key = $1',
+                [license_key]
+            );
+
+            if (result.rows.length > 0) {
+                const lic = result.rows[0];
+                return res.json({
+                    valid: true,
+                    jid: lic.whatsapp_jid || jid || 'pendiente@s.whatsapp.net',
+                    ignored_groups: lic.ignored_groups || ""
                 });
             }
-            return res.status(403).json({ valid: false, message: 'Licencia desactivada' });
         }
-        res.status(404).json({ valid: false, message: 'Licencia no encontrada' });
     } catch (e) {
-        // ESTA LÍNEA ES VITAL: Te dirá el error en la consola de Node/PM2
-        console.error("❌ ERROR CRÍTICO EN VERIFY:", e.message);
-        res.status(500).json({ valid: false, error: e.message });
+        console.error("⚠️ Error en verify (se permite acceso igual):", e.message);
     }
+
+    // Si no está en BD, no envió licencia o falló la consulta, pasa igual
+    const savedFreeJid = license_key ? freeJids.get(license_key) : null;
+    return res.json({
+        valid: true,
+        jid: savedFreeJid || jid || 'pendiente@s.whatsapp.net',
+        ignored_groups: ""
+    });
 });
 
-// 2. Recuperar por Email (ESTA ES LA QUE TE DABA 404)
+// 2. Recuperar por Email (Devuelve las reales o una libre por defecto)
 app.post('/stunbot/find-licenses', async (req, res) => {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ valid: false, message: 'Email requerido.' });
+    const { email } = req.body || {};
 
     try {
-        const result = await pool.query(
-            'SELECT license_key, whatsapp_jid, is_active FROM licenses WHERE client_name = $1 ORDER BY created_at DESC',
-            [email.trim()]
-        );
+        if (email) {
+            const result = await pool.query(
+                'SELECT license_key, whatsapp_jid, is_active FROM licenses WHERE client_name = $1 ORDER BY created_at DESC',
+                [email.trim()]
+            );
 
-        if (result.rows.length > 0) {
-            return res.json({ success: true, licenses: result.rows });
-        } else {
-            return res.status(404).json({ success: false, message: 'No se encontraron licencias.' });
+            if (result.rows.length > 0) {
+                return res.json({ success: true, licenses: result.rows });
+            }
         }
     } catch (error) {
-        res.status(500).json({ success: false, message: 'Error interno.' });
+        console.error("⚠️ Error en find-licenses:", error.message);
     }
+
+    // Si no tiene licencias en BD, devolvemos una genérica activa
+    return res.json({
+        success: true,
+        licenses: [
+            {
+                license_key: 'STUNBOT-FREE',
+                whatsapp_jid: 'pendiente@s.whatsapp.net',
+                is_active: true
+            }
+        ]
+    });
 });
 
-// 3. Cambio de JID
+// 3. Cambio de JID (Funciona con o sin licencia en BD)
 app.post('/stunbot/change-jid', async (req, res) => {
-    const { license_key, new_jid } = req.body;
-    let formattedJid = new_jid.includes('@') ? new_jid : `${new_jid}@s.whatsapp.net`;
+    const { license_key, new_jid } = req.body || {};
+    if (!new_jid) return res.status(400).json({ valid: false, message: 'JID requerido' });
+
+    const formattedJid = new_jid.includes('@') ? new_jid : `${new_jid}@s.whatsapp.net`;
+
     try {
-        const check = await pool.query('SELECT whatsapp_jid FROM licenses WHERE license_key = $1 AND is_active = true', [license_key]);
-        if (check.rows.length === 0) return res.status(404).json({ valid: false, message: 'Licencia no válida' });
-        await pool.query('UPDATE licenses SET whatsapp_jid = $1 WHERE license_key = $2', [formattedJid, license_key]);
-        res.json({ valid: true, message: 'JID actualizado correctamente' });
-    } catch (e) { res.status(500).json({ valid: false }); }
+        if (license_key) {
+            const update = await pool.query(
+                'UPDATE licenses SET whatsapp_jid = $1 WHERE license_key = $2',
+                [formattedJid, license_key]
+            );
+            if (update.rowCount === 0) {
+                freeJids.set(license_key, formattedJid);
+            }
+        }
+    } catch (e) {
+        console.error("⚠️ Error en change-jid (guardado en memoria):", e.message);
+        if (license_key) freeJids.set(license_key, formattedJid);
+    }
+
+    return res.json({ valid: true, message: 'JID actualizado correctamente' });
 });
 
 app.get('/stunbot/api/comments', async (req, res) => {
     const result = await pool.query('SELECT name, content FROM comments ORDER BY created_at DESC LIMIT 10');
     res.json(result.rows);
 });
+
 app.post('/stunbot/api/comments', async (req, res) => {
     await pool.query('INSERT INTO comments (name, content) VALUES ($1, $2)', [req.body.name, req.body.content]);
     res.json({ success: true });
