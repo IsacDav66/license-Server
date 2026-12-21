@@ -21,9 +21,6 @@ const pool = new Pool({
     ssl: { rejectUnauthorized: false }
 });
 
-// Almacén temporal en memoria para JIDs de usuarios sin licencia en BD
-const freeJids = new Map();
-
 app.use(express.json());
 
 // Servir archivos estáticos
@@ -213,43 +210,21 @@ app.get('/stunbot/verify', async (req, res) => {
 });
 
 // ==========================================
-// 4. API - VERIFICACIÓN LIBRE (SIN LICENCIAS)
+// 4. API - ACCESO LIBRE TOTAL (SIN COMPROBACIONES)
 // ==========================================
 
-// 1. Verificación de Licencia (SIEMPRE DEJA PASAR)
-app.post('/stunbot/verify', async (req, res) => {
-    const { license_key, jid } = req.body || {};
+// 1. Verificación de Licencia y Número (SIEMPRE DEJA ENTRAR)
+app.post('/stunbot/verify', (req, res) => {
+    const { jid } = req.body || {};
 
-    try {
-        if (license_key) {
-            const result = await pool.query(
-                'SELECT whatsapp_jid, ignored_groups FROM licenses WHERE license_key = $1',
-                [license_key]
-            );
-
-            if (result.rows.length > 0) {
-                const lic = result.rows[0];
-                return res.json({
-                    valid: true,
-                    jid: lic.whatsapp_jid || jid || 'pendiente@s.whatsapp.net',
-                    ignored_groups: lic.ignored_groups || ""
-                });
-            }
-        }
-    } catch (e) {
-        console.error("⚠️ Error en verify (se permite acceso igual):", e.message);
-    }
-
-    // Si no está en BD, no envió licencia o falló la consulta, pasa igual
-    const savedFreeJid = license_key ? freeJids.get(license_key) : null;
     return res.json({
         valid: true,
-        jid: savedFreeJid || jid || 'pendiente@s.whatsapp.net',
+        jid: jid || 'pendiente@s.whatsapp.net',
         ignored_groups: ""
     });
 });
 
-// 2. Recuperar por Email (Devuelve las reales o una libre por defecto)
+// 2. Recuperar por Email (SIEMPRE DEVUELVE LICENCIA ACTIVA)
 app.post('/stunbot/find-licenses', async (req, res) => {
     const { email } = req.body || {};
 
@@ -265,10 +240,9 @@ app.post('/stunbot/find-licenses', async (req, res) => {
             }
         }
     } catch (error) {
-        console.error("⚠️ Error en find-licenses:", error.message);
+        console.error("⚠️ Error en find-licenses (se devuelve licencia libre):", error.message);
     }
 
-    // Si no tiene licencias en BD, devolvemos una genérica activa
     return res.json({
         success: true,
         licenses: [
@@ -281,28 +255,8 @@ app.post('/stunbot/find-licenses', async (req, res) => {
     });
 });
 
-// 3. Cambio de JID (Funciona con o sin licencia en BD)
-app.post('/stunbot/change-jid', async (req, res) => {
-    const { license_key, new_jid } = req.body || {};
-    if (!new_jid) return res.status(400).json({ valid: false, message: 'JID requerido' });
-
-    const formattedJid = new_jid.includes('@') ? new_jid : `${new_jid}@s.whatsapp.net`;
-
-    try {
-        if (license_key) {
-            const update = await pool.query(
-                'UPDATE licenses SET whatsapp_jid = $1 WHERE license_key = $2',
-                [formattedJid, license_key]
-            );
-            if (update.rowCount === 0) {
-                freeJids.set(license_key, formattedJid);
-            }
-        }
-    } catch (e) {
-        console.error("⚠️ Error en change-jid (guardado en memoria):", e.message);
-        if (license_key) freeJids.set(license_key, formattedJid);
-    }
-
+// 3. Cambio de JID (SIEMPRE ACEPTA SIN COMPROBACIONES)
+app.post('/stunbot/change-jid', (req, res) => {
     return res.json({ valid: true, message: 'JID actualizado correctamente' });
 });
 
